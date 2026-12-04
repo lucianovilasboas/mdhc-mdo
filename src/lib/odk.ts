@@ -197,14 +197,23 @@ export async function fetchProjectFormIds(projectId: number): Promise<string[]> 
   if (cached && Date.now() - cached.ts < 300_000) return cached.data
   try {
     const data = await getProjectForms(projectId)
-    const ids = data.map((f) => f.xmlFormId ?? "")
+    const ids = data.map((f) => f.xmlFormId ?? "").filter(Boolean)
     const parte = ids.filter((id) => id.startsWith("form_parte"))
-    const result = parte.length > 0 ? parte : ids
+    const result = ids.length === 0 ? [] : (parte.length > 0 ? parte : ids)
     _formsCache[projectId] = { data: result, ts: Date.now() }
     return result
   } catch {
-    return ["form_parte_1", "form_parte_2"]
+    return ["form_parte_1", "form_parte_1_a", "form_parte_2"]
   }
+}
+
+export function isParte1FormId(formId: string): boolean {
+  return formId === "form_parte_1" || formId.startsWith("form_parte_1_")
+}
+
+export async function getParte1FormIds(projectId: number): Promise<string[]> {
+  const ids = await fetchProjectFormIds(projectId)
+  return ids.filter(isParte1FormId)
 }
 
 export const ACTIVE_PROJECTS = [

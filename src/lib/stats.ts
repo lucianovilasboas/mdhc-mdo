@@ -1,4 +1,8 @@
-import { queryOData, getEntities, getAllSubmissions, fetchActiveProjects, ActiveProject } from "./odk"
+import {
+  queryOData, getEntities, getAllSubmissions,
+  fetchActiveProjects, fetchProjectFormIds, getParte1FormIds, isParte1FormId,
+  ActiveProject,
+} from "./odk"
 import { getCached, setCache } from "./cache"
 import { log } from "./logger"
 import { RIGHTS_FIELDS } from "@/types"
@@ -155,13 +159,23 @@ export async function getKPIs(projectId?: number) {
 
   for (const p of projects) {
     try {
-      const [p1, p2, agents, idosos] = await Promise.all([
-        queryOData(p.id, "form_parte_1", 1).catch(() => ({ "@odata.count": 0, value: [] as unknown[] })),
-        queryOData(p.id, "form_parte_2", 1).catch(() => ({ "@odata.count": 0, value: [] as unknown[] })),
+      const formIds = await fetchProjectFormIds(p.id)
+      const parte1Ids = formIds.filter(isParte1FormId)
+      const hasParte2 = formIds.includes("form_parte_2")
+
+      const [p1List, p2, agents, idosos] = await Promise.all([
+        Promise.all(
+          parte1Ids.map((fid) =>
+            queryOData(p.id, fid, 1).catch(() => ({ "@odata.count": 0, value: [] as unknown[] }))
+          )
+        ),
+        hasParte2
+          ? queryOData(p.id, "form_parte_2", 1).catch(() => ({ "@odata.count": 0, value: [] as unknown[] }))
+          : Promise.resolve({ "@odata.count": 0, value: [] as unknown[] }),
         getEntities(p.id, "Agentes").catch(() => []),
         getEntities(p.id, "pessoas_idosas").catch(() => []),
       ])
-      const c1 = p1["@odata.count"] ?? 0
+      const c1 = p1List.reduce((acc, r) => acc + (r["@odata.count"] ?? 0), 0)
       const c2 = p2["@odata.count"] ?? 0
       const agentCount = agents.length
       const idosoCount = idosos.length || c1
@@ -176,7 +190,7 @@ export async function getKPIs(projectId?: number) {
         if (c) citySet.add(`${p.id}:${c.cidade}`)
       }
 
-      for (const d of [p1, p2]) {
+      for (const d of [...p1List, p2]) {
         const value = d.value as unknown[] | undefined
         const sd = (value?.[0] as SubmissionRow | undefined)?.__system?.submissionDate
         if (sd && (!lastSubmissionDate || sd > lastSubmissionDate)) lastSubmissionDate = sd
@@ -231,12 +245,15 @@ export async function getSubmissionsTimeline(projectId?: number, city?: string):
       }
     }
 
-    for (const form of ["form_parte_1", "form_parte_2"]) {
+    const forms = await fetchProjectFormIds(p.id)
+    for (const form of forms) {
+      const isParte1 = isParte1FormId(form)
+      if (!isParte1 && form !== "form_parte_2") continue
       try {
         const values = await getAllSubmissions(p.id, form) as SubmissionRow[]
         for (const v of values) {
           if (filterCity) {
-            if (form === "form_parte_1") {
+            if (isParte1) {
               const submissionCity = normalizarMunicipio(v.preliminar?.municipio_nome ?? "")
               if (submissionCity.toLowerCase() !== filterCity.toLowerCase()) continue
             } else {
@@ -251,7 +268,7 @@ export async function getSubmissionsTimeline(projectId?: number, city?: string):
           if (!daily[day]) {
             daily[day] = { date: day, parte1: 0, parte2: 0, total: 0 }
           }
-          if (form === "form_parte_1") daily[day].parte1++
+          if (isParte1) daily[day].parte1++
           else daily[day].parte2++
           daily[day].total++
         }
@@ -325,7 +342,10 @@ export async function getAgentRanking(projectId?: number): Promise<AgentStat[]> 
   }
 
   for (const p of projects) {
-    for (const form of ["form_parte_1", "form_parte_2"]) {
+    const forms = await fetchProjectFormIds(p.id)
+    for (const form of forms) {
+      const isParte1 = isParte1FormId(form)
+      if (!isParte1 && form !== "form_parte_2") continue
       try {
         const values = await getAllSubmissions(p.id, form) as SubmissionRow[]
         for (const v of values) {
@@ -341,7 +361,7 @@ export async function getAgentRanking(projectId?: number): Promise<AgentStat[]> 
             }
           }
           agentMap[canonicalName].submissions++
-          if (form === "form_parte_1") agentMap[canonicalName].parte1++
+          if (isParte1) agentMap[canonicalName].parte1++
           else agentMap[canonicalName].parte2++
           const sd = v.__system?.submissionDate
           if (sd && sd > agentMap[canonicalName].lastSubmission) agentMap[canonicalName].lastSubmission = sd
@@ -371,28 +391,31 @@ export async function getDemographics(projectId?: number): Promise<DemographicPr
   const avaliacao_saude: Record<string, number> = {}
 
   for (const p of projects) {
-    try {
-      const values = await getAllSubmissions(p.id, "form_parte_1") as SubmissionRow[]
-      for (const v of values) {
-        const s = socioDemo(v)
-        if (s?.idade) {
-          if (s.idade < 70) idade["60-69"]++
-          else if (s.idade < 80) idade["70-79"]++
-          else idade["80+"]++
+    const parte1Ids = await getParte1FormIds(p.id)
+    for (const formId of parte1Ids) {
+      try {
+        const values = await getAllSubmissions(p.id, formId) as SubmissionRow[]
+        for (const v of values) {
+          const s = socioDemo(v)
+          if (s?.idade) {
+            if (s.idade < 70) idade["60-69"]++
+            else if (s.idade < 80) idade["70-79"]++
+            else idade["80+"]++
+          }
+          if (s?.genero) genero[s.genero] = (genero[s.genero] || 0) + 1
+          if (s?.cor_etnia) cor_etnia[s.cor_etnia] = (cor_etnia[s.cor_etnia] || 0) + 1
+          if (s?.escolaridade) escolaridade[s.escolaridade] = (escolaridade[s.escolaridade] || 0) + 1
+
+          const tr = trabalhoRenda(v)
+          if (tr?.renda_individual_mensal) renda[tr.renda_individual_mensal] = (renda[tr.renda_individual_mensal] || 0) + 1
+          if (tr?.renda_familiar_mensal) rendaFamiliar[tr.renda_familiar_mensal] = (rendaFamiliar[tr.renda_familiar_mensal] || 0) + 1
+
+          const cs = condicaoSaude(v)
+          if (cs?.avaliacao_saude) avaliacao_saude[cs.avaliacao_saude] = (avaliacao_saude[cs.avaliacao_saude] || 0) + 1
         }
-        if (s?.genero) genero[s.genero] = (genero[s.genero] || 0) + 1
-        if (s?.cor_etnia) cor_etnia[s.cor_etnia] = (cor_etnia[s.cor_etnia] || 0) + 1
-        if (s?.escolaridade) escolaridade[s.escolaridade] = (escolaridade[s.escolaridade] || 0) + 1
-
-        const tr = trabalhoRenda(v)
-        if (tr?.renda_individual_mensal) renda[tr.renda_individual_mensal] = (renda[tr.renda_individual_mensal] || 0) + 1
-        if (tr?.renda_familiar_mensal) rendaFamiliar[tr.renda_familiar_mensal] = (rendaFamiliar[tr.renda_familiar_mensal] || 0) + 1
-
-        const cs = condicaoSaude(v)
-        if (cs?.avaliacao_saude) avaliacao_saude[cs.avaliacao_saude] = (avaliacao_saude[cs.avaliacao_saude] || 0) + 1
+      } catch {
+        /* skip */
       }
-    } catch {
-      /* skip */
     }
   }
 
@@ -710,11 +733,6 @@ export async function getRightsIndicatorsByCity(projectId?: number): Promise<Cit
 
 const MAP_POINTS_TTL = 10 * 60 * 1000
 
-const MAP_FORMS = [
-  { form: "parte1", formId: "form_parte_1" },
-  { form: "parte2", formId: "form_parte_2" },
-] as const
-
 /**
  * Pontos geográficos por submissão com localização preenchida.
  * Só entram registros cujo formulário capturou coordenadas (sem viés de cidade).
@@ -735,7 +753,14 @@ export async function getMapPoints(projectId?: number): Promise<MapPoint[]> {
       cityLookup = {}
     }
 
-    for (const { form, formId } of MAP_FORMS) {
+    const formIds = await fetchProjectFormIds(p.id)
+    const mapForms: { form: "parte1" | "parte2"; formId: string }[] = []
+    for (const fid of formIds) {
+      if (isParte1FormId(fid)) mapForms.push({ form: "parte1", formId: fid })
+      else if (fid === "form_parte_2") mapForms.push({ form: "parte2", formId: fid })
+    }
+
+    for (const { form, formId } of mapForms) {
       try {
         const count = await queryOData(p.id, formId, 1).catch(() => ({ "@odata.count": 0 }))
         if (!count["@odata.count"]) continue
