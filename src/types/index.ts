@@ -104,6 +104,27 @@ export interface TimelinePoint {
   total: number
 }
 
+export interface FuncionamentoItem {
+  key: string
+  atividade: string
+  nenhuma: number
+  alguma: number
+  muita: number
+  naoConsegue: number
+  nsNr: number
+  total: number
+}
+
+export interface FuncionamentoProfile {
+  totalRespostas: number
+  atividades: FuncionamentoItem[]
+  frequencia: { label: string; count: number }[]
+  causaDificuldade: { label: string; count: number }[]
+  contaApoio: { label: string; count: number }[]
+  tiposApoio: { label: string; count: number }[]
+  consideraPcd: { label: string; count: number }[]
+}
+
 export interface DemographicProfile {
   idade: { faixa: string; count: number }[]
   genero: { label: string; count: number }[]
@@ -112,6 +133,7 @@ export interface DemographicProfile {
   renda: { label: string; count: number }[]
   rendaFamiliar: { label: string; count: number }[]
   avaliacao_saude: { label: string; count: number }[]
+  funcionamento?: FuncionamentoProfile
 }
 
 /** Indicadores binários de violação de direitos (Parte 2) — fonte única. */
