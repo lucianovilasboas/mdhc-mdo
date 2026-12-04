@@ -10,6 +10,7 @@ import type {
   TimelinePoint, CityStat, AgentStat, DemographicProfile,
   RightsIndicator, MultiSelectIndicator, MultiSelectItem,
   CityMultiSelectEntry, CityRightsEntry, MapPoint,
+  FuncionamentoItem, FuncionamentoProfile,
 } from "@/types"
 
 /* ------------------------------------------------------------------ */
@@ -54,14 +55,33 @@ function label(category: string, key: string) {
 /* Normalização de município                                           */
 /* ------------------------------------------------------------------ */
 
-const MUNICIPIO_CORRECOES: Record<string, string> = {
-  invinhema: "Ivinhema",
+/** Chave de comparação: sem acentos, minúscula e sem espaços duplicados. */
+function chaveMunicipio(nome: string): string {
+  return nome
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
 }
 
-/** Corrige typos/acentos conhecidos nos nomes de município vindos do ODK. */
+/**
+ * Variantes digitadas manualmente no campo "outro município" que devem ser
+ * consolidadas em um único nome canônico (evita fragmentação nos gráficos).
+ */
+const MUNICIPIO_CORRECOES: Record<string, string> = {
+  invinhema: "Ivinhema",
+  "frei": "Frei Miguelinho",
+  "frei miguelinho": "Frei Miguelinho",
+  "cumaru pernambuco": "Cumaru",
+  "vitoria de santo antao": "Vitória de Santo Antão",
+}
+
+/** Corrige typos/acentos/caixa conhecidos nos nomes de município vindos do ODK. */
 export function normalizarMunicipio(nome: string): string {
-  const key = nome.trim().toLowerCase()
-  return MUNICIPIO_CORRECOES[key] ?? nome.trim()
+  const bruto = nome.trim()
+  if (!bruto) return bruto
+  return MUNICIPIO_CORRECOES[chaveMunicipio(bruto)] ?? bruto
 }
 
 interface OdkEntityLabel {
@@ -255,11 +275,11 @@ export async function getSubmissionsTimeline(projectId?: number, city?: string):
           if (filterCity) {
             if (isParte1) {
               const submissionCity = normalizarMunicipio(v.preliminar?.municipio_nome ?? "")
-              if (submissionCity.toLowerCase() !== filterCity.toLowerCase()) continue
+              if (chaveMunicipio(submissionCity) !== chaveMunicipio(filterCity)) continue
             } else {
               const uuid = v.preliminar?.pessoa_idosa ?? ""
               const entityCity = normalizarMunicipio(cityLookup?.[uuid] ?? "")
-              if (entityCity.toLowerCase() !== filterCity.toLowerCase()) continue
+              if (chaveMunicipio(entityCity) !== chaveMunicipio(filterCity)) continue
             }
           }
           const date = v.__system?.submissionDate
@@ -380,6 +400,132 @@ export async function getAgentRanking(projectId?: number): Promise<AgentStat[]> 
 /* Perfil demográfico                                                  */
 /* ------------------------------------------------------------------ */
 
+/** Bloco 5A — presente apenas no Formulário Parte 1 (a). */
+const FUNCIONAMENTO_ATIVIDADES = [
+  { key: "formas_pergunta_a", atividade: "Enxergar" },
+  { key: "formas_pergunta_b", atividade: "Ouvir" },
+  { key: "formas_pergunta_c", atividade: "Andar ou subir degraus" },
+  { key: "formas_pergunta_d", atividade: "Lembrar ou se concentrar" },
+  { key: "formas_pergunta_e", atividade: "Se cuidar (banho, vestir-se)" },
+  { key: "formas_pergunta_f", atividade: "Se comunicar" },
+  { key: "formas_pergunta_g", atividade: "Resolver coisas do dia a dia" },
+] as const
+
+const FORMAS_COTIDIANO: Record<string, keyof Omit<FuncionamentoItem, "key" | "atividade" | "total">> = {
+  "nenhuma-dificuldade": "nenhuma",
+  "alguma-dificuldade": "alguma",
+  "muita-dificuldade": "muita",
+  "nao-consegue-de-modo-algum": "naoConsegue",
+  "ns_nr": "nsNr",
+}
+
+const FUNCIONAMENTO_LABELS: Record<string, Record<string, string>> = {
+  frequencia: {
+    "sao-continuas": "São contínuas",
+    "aparecem-em-alguns-periodos": "Aparecem em alguns períodos",
+    "variam-bastante-ao-longo-do-tempo": "Variam bastante ao longo do tempo",
+    "ns_nr": "Não sabe/não responde",
+  },
+  causa: {
+    "condicoes-do-ambiente": "Condições do ambiente",
+    "falta-de-apoio-ou-ajuda": "Falta de apoio ou ajuda",
+    "atitudes-de-outras-pessoas": "Atitudes de outras pessoas",
+    "condicoes-de-saude": "Condições de saúde",
+    "combinacao-desses-fatores": "Combinação desses fatores",
+    "ns_nr": "Não sabe/não responde",
+  },
+  contaApoio: {
+    "sim": "Sim",
+    "nao": "Não",
+    "ja-possui-apoio-suficiente": "Já possui apoio suficiente",
+    "ns_nr": "Não sabe/não responde",
+  },
+  tiposApoio: {
+    "pessoas": "Pessoas",
+    "servicos": "Serviços",
+    "adaptacoes": "Adaptações",
+  },
+  pcd: {
+    "sim": "Sim",
+    "nao": "Não",
+    "prefere-nao-responder": "Prefere não responder",
+  },
+}
+
+interface FuncionamentoBlock {
+  formas_pergunta_a?: string
+  formas_pergunta_b?: string
+  formas_pergunta_c?: string
+  formas_pergunta_d?: string
+  formas_pergunta_e?: string
+  formas_pergunta_f?: string
+  formas_pergunta_g?: string
+  formas_experiencias_5a2?: string
+  formas_experiencias_5a3?: string
+  formas_experiencias_5a4?: string
+  formas_experiencias_5a4_apoios?: string
+  formas_experiencias_5a5?: string
+}
+
+function funcionamentoBloco(v: SubmissionRow): FuncionamentoBlock | undefined {
+  return v.entrevista?.formas_funcionamento as FuncionamentoBlock | undefined
+}
+
+function contabilizarFuncionamento(
+  bloco: FuncionamentoBlock,
+  atividades: Record<string, Record<string, number>>,
+  frequencia: Record<string, number>,
+  causa: Record<string, number>,
+  contaApoio: Record<string, number>,
+  tiposApoio: Record<string, number>,
+  pcd: Record<string, number>,
+): boolean {
+  for (const { key } of FUNCIONAMENTO_ATIVIDADES) {
+    const grupo = FORMAS_COTIDIANO[bloco[key] ?? ""]
+    if (grupo) atividades[key][grupo]++
+  }
+  if (bloco.formas_experiencias_5a2) frequencia[bloco.formas_experiencias_5a2] = (frequencia[bloco.formas_experiencias_5a2] || 0) + 1
+  if (bloco.formas_experiencias_5a3) causa[bloco.formas_experiencias_5a3] = (causa[bloco.formas_experiencias_5a3] || 0) + 1
+  if (bloco.formas_experiencias_5a4) contaApoio[bloco.formas_experiencias_5a4] = (contaApoio[bloco.formas_experiencias_5a4] || 0) + 1
+  if (bloco.formas_experiencias_5a4_apoios) {
+    for (const token of bloco.formas_experiencias_5a4_apoios.split(" ")) {
+      const t = token.trim()
+      if (t) tiposApoio[t] = (tiposApoio[t] || 0) + 1
+    }
+  }
+  if (bloco.formas_experiencias_5a5) pcd[bloco.formas_experiencias_5a5] = (pcd[bloco.formas_experiencias_5a5] || 0) + 1
+  return Object.keys(bloco).some((k) => bloco[k as keyof FuncionamentoBlock])
+}
+
+function montarFuncionamento(
+  totalRespostas: number,
+  atividades: Record<string, Record<string, number>>,
+  frequencia: Record<string, number>,
+  causa: Record<string, number>,
+  contaApoio: Record<string, number>,
+  tiposApoio: Record<string, number>,
+  pcd: Record<string, number>,
+): FuncionamentoProfile | undefined {
+  if (totalRespostas === 0) return undefined
+  const mapEntries = (
+    counts: Record<string, number>,
+    labels: Record<string, string>,
+  ) => Object.entries(counts).map(([k, count]) => ({ label: labels[k] ?? k, count }))
+  return {
+    totalRespostas,
+    atividades: FUNCIONAMENTO_ATIVIDADES.map(({ key, atividade }) => {
+      const c = atividades[key]
+      const total = Object.values(c).reduce((s, n) => s + n, 0)
+      return { key, atividade, ...c, total } as FuncionamentoItem
+    }),
+    frequencia: mapEntries(frequencia, FUNCIONAMENTO_LABELS.frequencia),
+    causaDificuldade: mapEntries(causa, FUNCIONAMENTO_LABELS.causa),
+    contaApoio: mapEntries(contaApoio, FUNCIONAMENTO_LABELS.contaApoio),
+    tiposApoio: mapEntries(tiposApoio, FUNCIONAMENTO_LABELS.tiposApoio),
+    consideraPcd: mapEntries(pcd, FUNCIONAMENTO_LABELS.pcd),
+  }
+}
+
 export async function getDemographics(projectId?: number): Promise<DemographicProfile> {
   const projects = await getProjects(projectId)
   const idade: Record<string, number> = { "60-69": 0, "70-79": 0, "80+": 0 }
@@ -389,6 +535,17 @@ export async function getDemographics(projectId?: number): Promise<DemographicPr
   const renda: Record<string, number> = {}
   const rendaFamiliar: Record<string, number> = {}
   const avaliacao_saude: Record<string, number> = {}
+
+  const funcAtividades: Record<string, Record<string, number>> = {}
+  for (const { key } of FUNCIONAMENTO_ATIVIDADES) {
+    funcAtividades[key] = { nenhuma: 0, alguma: 0, muita: 0, naoConsegue: 0, nsNr: 0 }
+  }
+  const funcFrequencia: Record<string, number> = {}
+  const funcCausa: Record<string, number> = {}
+  const funcContaApoio: Record<string, number> = {}
+  const funcTiposApoio: Record<string, number> = {}
+  const funcPcd: Record<string, number> = {}
+  let funcTotal = 0
 
   for (const p of projects) {
     const parte1Ids = await getParte1FormIds(p.id)
@@ -412,6 +569,11 @@ export async function getDemographics(projectId?: number): Promise<DemographicPr
 
           const cs = condicaoSaude(v)
           if (cs?.avaliacao_saude) avaliacao_saude[cs.avaliacao_saude] = (avaliacao_saude[cs.avaliacao_saude] || 0) + 1
+
+          const ff = funcionamentoBloco(v)
+          if (ff && contabilizarFuncionamento(ff, funcAtividades, funcFrequencia, funcCausa, funcContaApoio, funcTiposApoio, funcPcd)) {
+            funcTotal++
+          }
         }
       } catch {
         /* skip */
@@ -427,6 +589,10 @@ export async function getDemographics(projectId?: number): Promise<DemographicPr
     renda: Object.entries(renda).map(([k, count]) => ({ label: label("renda", k), count })),
     rendaFamiliar: Object.entries(rendaFamiliar).map(([k, count]) => ({ label: label("renda", k), count })),
     avaliacao_saude: Object.entries(avaliacao_saude).map(([k, count]) => ({ label: label("avaliacao_saude", k), count })),
+    funcionamento: montarFuncionamento(
+      funcTotal, funcAtividades, funcFrequencia, funcCausa,
+      funcContaApoio, funcTiposApoio, funcPcd,
+    ),
   }
 }
 
