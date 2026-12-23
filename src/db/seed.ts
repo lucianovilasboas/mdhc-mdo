@@ -58,6 +58,7 @@ async function seed() {
     { id: "10", name: "Ronald Cavalcanti", email: "ronald.cavalcanti@ufpe.br", role: "user", projectId: "8" },
     { id: "11", name: "Lívia Basile", email: "liviabasile@ufgd.edu.br", role: "user", projectId: "7" },
     { id: "12", name: "CGEAS", email: "cgeas@mdh.gov.br", role: "admin", projectId: null },
+    { id: "13", name: "Jardel Caldeira Brant", email: "jardel.brant@ifnmg.edu.br", role: "user", projectId: "16" },
   ]
 
   for (const u of usuarios) {
