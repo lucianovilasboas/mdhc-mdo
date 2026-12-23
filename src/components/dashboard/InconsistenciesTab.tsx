@@ -82,9 +82,10 @@ function ExperimentalWarning() {
         <div className="space-y-1">
           <p className="font-semibold">Experimental</p>
           <p className="text-muted-foreground">
-            Esta aba está em fase experimental e é somente para consulta. Não utilize esta
-            ferramenta para fazer alterações nos formulários ou nos registros. As correções devem
-            ser feitas diretamente no ODK Central por um responsável autorizado, com backup prévio.
+            Esta aba está em fase experimental e destinada apenas a reportar possíveis erros e
+            inconsistências nos dados. Não faça alterações nos formulários nem nos registros com
+            base nestas informações. A aba será liberada após ser corrigida e testada; até lá, não
+            realize nenhuma alteração nos formulários.
           </p>
         </div>
       </CardContent>
