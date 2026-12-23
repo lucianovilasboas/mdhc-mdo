@@ -74,6 +74,24 @@ function GroupCard({ group }: { group: InconsistencyGroup }) {
   )
 }
 
+function ExperimentalWarning() {
+  return (
+    <Card className="border-amber-500/60 bg-amber-50/70 dark:bg-amber-950/20">
+      <CardContent className="flex gap-3 p-4 text-sm">
+        <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" aria-hidden />
+        <div className="space-y-1">
+          <p className="font-semibold">Experimental</p>
+          <p className="text-muted-foreground">
+            Esta aba está em fase experimental e é somente para consulta. Não utilize esta
+            ferramenta para fazer alterações nos formulários ou nos registros. As correções devem
+            ser feitas diretamente no ODK Central por um responsável autorizado, com backup prévio.
+          </p>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 export function InconsistenciesTab({ projectId }: { projectId?: number }) {
   const { data, loading, error, recarregar } = useOdkData<InconsistencyGroup[]>("inconsistencias", projectId)
 
@@ -93,17 +111,20 @@ export function InconsistenciesTab({ projectId }: { projectId?: number }) {
 
   if (groups.length === 0) {
     return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
-          <CheckCircle2 className="h-8 w-8" style={{ color: PALETA_CORES.verde }} aria-hidden />
-          <div>
-            <p className="font-medium">Nenhuma inconsistência encontrada</p>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Os dados atuais estão padronizados e os vínculos entre formulários e entidades estão coerentes.
-            </p>
-          </div>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <ExperimentalWarning />
+        <Card>
+          <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
+            <CheckCircle2 className="h-8 w-8" style={{ color: PALETA_CORES.verde }} aria-hidden />
+            <div>
+              <p className="font-medium">Nenhuma inconsistência encontrada</p>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Os dados atuais estão padronizados e os vínculos entre formulários e entidades estão coerentes.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
     )
   }
 
@@ -119,6 +140,7 @@ export function InconsistenciesTab({ projectId }: { projectId?: number }) {
           </CardDescription>
         </CardHeader>
       </Card>
+      <ExperimentalWarning />
       {groups.map((g) => (
         <GroupCard key={g.id} group={g} />
       ))}
