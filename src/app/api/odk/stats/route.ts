@@ -4,6 +4,7 @@ import {
   getAgentRanking, getDemographics, getRightsIndicators,
   getMultiSelectIndicators, getRightsIndicatorsByCity,
   getMultiSelectIndicatorsByCity, getMapPoints,
+  getDataInconsistencies,
 } from "@/lib/stats"
 import { getRequestScope, resolveProjectId } from "@/lib/scope"
 
@@ -60,6 +61,10 @@ export async function GET(req: NextRequest) {
       }
       case "pontos": {
         const data = await getMapPoints(projectId)
+        return NextResponse.json(data)
+      }
+      case "inconsistencias": {
+        const data = await getDataInconsistencies(projectId)
         return NextResponse.json(data)
       }
       default:

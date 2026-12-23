@@ -219,6 +219,33 @@ export interface CityRightsEntry {
   indicators: RightsIndicator[]
 }
 
+export type InconsistencyType =
+  | "municipio_fora_padrao"
+  | "municipio_ausente"
+  | "label_entidade_desatualizado"
+  | "entidade_sem_submissao"
+  | "parte2_sem_vinculo"
+
+export interface InconsistencyRecord {
+  id: string
+  name?: string
+  createdAt?: string
+}
+
+export interface InconsistencyGroup {
+  id: string
+  type: InconsistencyType
+  projectId: number
+  projectName: string
+  formId?: string
+  field?: string
+  foundValue?: string
+  expectedValue?: string
+  count: number
+  suggestion: string
+  records: InconsistencyRecord[]
+}
+
 export interface ODataSubmission {
   __id: string
   __system: {

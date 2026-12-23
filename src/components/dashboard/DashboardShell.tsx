@@ -1,12 +1,13 @@
 "use client"
 
 import { useSearchParams } from "next/navigation"
-import { LayoutDashboard, Users, HeartHandshake, ShieldAlert } from "lucide-react"
+import { LayoutDashboard, Users, HeartHandshake, ShieldAlert, AlertTriangle } from "lucide-react"
 import { Tabs } from "@/components/dashboard/Tabs"
 import { OverviewTab } from "@/components/dashboard/OverviewTab"
 import { AgentsProjectsTab } from "@/components/dashboard/AgentsProjectsTab"
 import { ProfileTab } from "@/components/dashboard/ProfileTab"
 import { RightsTab } from "@/components/dashboard/RightsTab"
+import { InconsistenciesTab } from "@/components/dashboard/InconsistenciesTab"
 import { useAsync } from "@/components/dashboard/useOdkData"
 import { PALETA_CORES } from "@/types"
 import type { ActiveProject } from "@/lib/odk"
@@ -16,6 +17,7 @@ const TABS = [
   { id: "agentes", label: "Agentes & Projetos", icon: Users, accent: PALETA_CORES.teal },
   { id: "perfil", label: "Perfil das pessoas idosas", icon: HeartHandshake, accent: PALETA_CORES.bronze },
   { id: "direitos", label: "Violação de direitos", icon: ShieldAlert, accent: PALETA_CORES.vermelho },
+  { id: "inconsistencias", label: "Inconsistências", icon: AlertTriangle, accent: PALETA_CORES.amarelo },
 ]
 
 export function DashboardShell({ selectedProjectId }: { selectedProjectId?: number }) {
@@ -52,6 +54,7 @@ export function DashboardShell({ selectedProjectId }: { selectedProjectId?: numb
       {tab === "agentes" && <AgentsProjectsTab projectId={selectedProjectId} />}
       {tab === "perfil" && <ProfileTab projectId={selectedProjectId} />}
       {tab === "direitos" && <RightsTab projectId={selectedProjectId} />}
+      {tab === "inconsistencias" && <InconsistenciesTab projectId={selectedProjectId} />}
     </main>
   )
 }

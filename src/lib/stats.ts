@@ -11,6 +11,7 @@ import type {
   RightsIndicator, MultiSelectIndicator, MultiSelectItem,
   CityMultiSelectEntry, CityRightsEntry, MapPoint,
   FuncionamentoItem, FuncionamentoProfile,
+  InconsistencyGroup, InconsistencyType,
 } from "@/types"
 
 /* ------------------------------------------------------------------ */
@@ -89,13 +90,31 @@ interface OdkEntityLabel {
   currentVersion?: { label?: string } | null
 }
 
-/** Extrai cidade/UF do label da entidade (formato "...|Bairro-Cidade/uf|uuid"). */
-function cidadeDaEntidade(e: OdkEntityLabel): { cidade: string; uf: string } | null {
+/**
+ * Lê o label da entidade apenas para vínculo/auditoria.
+ * O município exibido nos gráficos vem sempre do formulário (Parte 1).
+ */
+function partesDoLabelEntidade(e: OdkEntityLabel) {
   const label = e.currentVersion?.label ?? ""
-  const afterPipe = label.split("|")[1] || ""
+  const [nome = "", afterPipe = ""] = label.split("|")
   const match = afterPipe.match(/.*-([^/]+)\/([a-z]{2,3})$/i)
-  if (!match) return null
-  return { cidade: normalizarMunicipio(match[1]?.trim() ?? ""), uf: (match[2] ?? "").toUpperCase() }
+  const refUuid = label.match(/uuid:([0-9a-f-]+)\s*$/i)?.[1]
+  return {
+    nome: nome.trim(),
+    cidade: match?.[1]?.trim() ?? "",
+    uf: (match?.[2] ?? "").toUpperCase(),
+    refUuid,
+  }
+}
+
+function idSemPrefixo(id: string | undefined): string {
+  return (id ?? "").replace(/^uuid:/, "")
+}
+
+function cidadeDaSubmissao(v: SubmissionRow): { cidade: string; uf: string } | null {
+  const raw = v.preliminar?.municipio_nome?.trim() || v.preliminar?.municipio_outro?.trim() || ""
+  if (!raw) return null
+  return { cidade: normalizarMunicipio(raw), uf: (v.preliminar?.uf ?? "").toUpperCase() }
 }
 
 /* ------------------------------------------------------------------ */
@@ -104,9 +123,11 @@ function cidadeDaEntidade(e: OdkEntityLabel): { cidade: string; uf: string } | n
 
 interface SubmissionRow {
   preliminar?: {
+    auto_id?: string
     nome_agente?: string
     municipio?: string
     municipio_nome?: string
+    municipio_outro?: string
     uf?: string
     bairro?: string
     nome_pessoa_idosa?: string
@@ -117,6 +138,7 @@ interface SubmissionRow {
     }
   }
   entrevista?: Record<string, unknown>
+  meta?: { instanceID?: string; entity?: { label?: string } }
   __system?: { submissionDate?: string; submitterName?: string; submitterId?: string }
   __id?: string
 }
@@ -183,10 +205,10 @@ export async function getKPIs(projectId?: number) {
       const parte1Ids = formIds.filter(isParte1FormId)
       const hasParte2 = formIds.includes("form_parte_2")
 
-      const [p1List, p2, agents, idosos] = await Promise.all([
+      const [p1RowsList, p2, agents, idosos] = await Promise.all([
         Promise.all(
           parte1Ids.map((fid) =>
-            queryOData(p.id, fid, 1).catch(() => ({ "@odata.count": 0, value: [] as unknown[] }))
+            getAllSubmissions(p.id, fid).catch(() => [] as unknown[]) as Promise<SubmissionRow[]>
           )
         ),
         hasParte2
@@ -195,7 +217,7 @@ export async function getKPIs(projectId?: number) {
         getEntities(p.id, "Agentes").catch(() => []),
         getEntities(p.id, "pessoas_idosas").catch(() => []),
       ])
-      const c1 = p1List.reduce((acc, r) => acc + (r["@odata.count"] ?? 0), 0)
+      const c1 = p1RowsList.reduce((acc, rows) => acc + rows.length, 0)
       const c2 = p2["@odata.count"] ?? 0
       const agentCount = agents.length
       const idosoCount = idosos.length || c1
@@ -205,16 +227,16 @@ export async function getKPIs(projectId?: number) {
       totalAgents += agentCount
       perProject[p.id] = { submissions: c1 + c2, parte1: c1, parte2: c2, agents: agentCount, idosos: idosoCount }
 
-      for (const e of idosos) {
-        const c = cidadeDaEntidade(e)
-        if (c) citySet.add(`${p.id}:${c.cidade}`)
+      for (const rows of p1RowsList) {
+        for (const v of rows) {
+          const c = cidadeDaSubmissao(v)
+          if (c) citySet.add(`${p.id}:${c.cidade}`)
+          const sd = v.__system?.submissionDate
+          if (sd && (!lastSubmissionDate || sd > lastSubmissionDate)) lastSubmissionDate = sd
+        }
       }
-
-      for (const d of [...p1List, p2]) {
-        const value = d.value as unknown[] | undefined
-        const sd = (value?.[0] as SubmissionRow | undefined)?.__system?.submissionDate
-        if (sd && (!lastSubmissionDate || sd > lastSubmissionDate)) lastSubmissionDate = sd
-      }
+      const sd2 = (p2.value as SubmissionRow[] | undefined)?.[0]?.__system?.submissionDate
+      if (sd2 && (!lastSubmissionDate || sd2 > lastSubmissionDate)) lastSubmissionDate = sd2
     } catch {
       perProject[p.id] = { submissions: 0, parte1: 0, parte2: 0, agents: 0, idosos: 0 }
     }
@@ -251,15 +273,10 @@ export async function getSubmissionsTimeline(projectId?: number, city?: string):
   const filterCity = city ? normalizarMunicipio(city) : ""
 
   for (const p of projects) {
-    let cityLookup: Record<string, string> | null = null
+    let cityLookup: Record<string, { cidade: string; uf: string }> | null = null
     if (filterCity) {
       try {
-        const entities = await getEntities(p.id, "pessoas_idosas")
-        cityLookup = {}
-        for (const e of entities) {
-          const c = cidadeDaEntidade(e)
-          if (c) cityLookup[e.uuid] = c.cidade
-        }
+        cityLookup = await buildCityLookup(p.id)
       } catch {
         cityLookup = {}
       }
@@ -273,14 +290,10 @@ export async function getSubmissionsTimeline(projectId?: number, city?: string):
         const values = await getAllSubmissions(p.id, form) as SubmissionRow[]
         for (const v of values) {
           if (filterCity) {
-            if (isParte1) {
-              const submissionCity = normalizarMunicipio(v.preliminar?.municipio_nome ?? "")
-              if (chaveMunicipio(submissionCity) !== chaveMunicipio(filterCity)) continue
-            } else {
-              const uuid = v.preliminar?.pessoa_idosa ?? ""
-              const entityCity = normalizarMunicipio(cityLookup?.[uuid] ?? "")
-              if (chaveMunicipio(entityCity) !== chaveMunicipio(filterCity)) continue
-            }
+            const submissionCity = isParte1
+              ? (cidadeDaSubmissao(v)?.cidade ?? "")
+              : (cityLookup?.[v.preliminar?.pessoa_idosa ?? ""]?.cidade ?? "")
+            if (chaveMunicipio(submissionCity) !== chaveMunicipio(filterCity)) continue
           }
           const date = v.__system?.submissionDate
           if (!date) continue
@@ -313,13 +326,16 @@ export async function getCityStats(projectId?: number): Promise<CityStat[]> {
 
   for (const p of projects) {
     try {
-      const entities = await getEntities(p.id, "pessoas_idosas").catch(() => [])
+      const parte1Ids = await getParte1FormIds(p.id)
       const cityCount: Record<string, { count: number; uf: string }> = {}
-      for (const e of entities) {
-        const c = cidadeDaEntidade(e)
-        if (!c) continue
-        if (!cityCount[c.cidade]) cityCount[c.cidade] = { count: 0, uf: c.uf }
-        cityCount[c.cidade].count++
+      for (const fid of parte1Ids) {
+        const values = await getAllSubmissions(p.id, fid).catch(() => [] as unknown[]) as SubmissionRow[]
+        for (const v of values) {
+          const c = cidadeDaSubmissao(v)
+          if (!c) continue
+          if (!cityCount[c.cidade]) cityCount[c.cidade] = { count: 0, uf: c.uf }
+          cityCount[c.cidade].count++
+        }
       }
       for (const [city, info] of Object.entries(cityCount)) {
         const key = `${p.id}-${city}`
@@ -800,12 +816,36 @@ interface CityRightsAccumulator {
   totals: RightsTotals
 }
 
+async function carregarParte1(projectId: number): Promise<{ formId: string; valores: SubmissionRow[] }[]> {
+  const ids = await getParte1FormIds(projectId)
+  const out: { formId: string; valores: SubmissionRow[] }[] = []
+  for (const formId of ids) {
+    const valores = await getAllSubmissions(projectId, formId).catch(() => [] as unknown[]) as SubmissionRow[]
+    out.push({ formId, valores })
+  }
+  return out
+}
+
+/** Vínculo entidade (pessoa idosa) -> município da submissão da Parte 1. */
 async function buildCityLookup(projectId: number): Promise<Record<string, { cidade: string; uf: string }>> {
   try {
+    const parte1 = await carregarParte1(projectId)
+    const porSubmissao: Record<string, { cidade: string; uf: string }> = {}
+    for (const { valores } of parte1) {
+      for (const v of valores) {
+        const c = cidadeDaSubmissao(v)
+        if (!c) continue
+        for (const id of [v.__id, v.meta?.instanceID, v.preliminar?.auto_id]) {
+          const key = idSemPrefixo(id)
+          if (key) porSubmissao[key] = c
+        }
+      }
+    }
     const entities = await getEntities(projectId, "pessoas_idosas").catch(() => [])
     const lookup: Record<string, { cidade: string; uf: string }> = {}
     for (const e of entities) {
-      const c = cidadeDaEntidade(e)
+      const ref = partesDoLabelEntidade(e).refUuid
+      const c = ref ? porSubmissao[ref] : undefined
       if (c) lookup[e.uuid] = c
     }
     return lookup
@@ -941,8 +981,9 @@ export async function getMapPoints(projectId?: number): Promise<MapPoint[]> {
           let cidade = ""
           let uf = ""
           if (form === "parte1") {
-            cidade = normalizarMunicipio(v.preliminar?.municipio_nome ?? "")
-            uf = (v.preliminar?.uf ?? "").toUpperCase()
+            const c = cidadeDaSubmissao(v)
+            cidade = c?.cidade ?? ""
+            uf = c?.uf ?? ""
           } else {
             const c = cityLookup[v.preliminar?.pessoa_idosa ?? ""]
             cidade = c?.cidade ?? ""
@@ -971,4 +1012,149 @@ export async function getMapPoints(projectId?: number): Promise<MapPoint[]> {
   setCache(cacheKey, points, MAP_POINTS_TTL)
   log("stats", "getMapPoints", { projects: projects.length, points: points.length })
   return points
+}
+
+/* ------------------------------------------------------------------ */
+/* Inconsistências nos dados (auditoria)                               */
+/* ------------------------------------------------------------------ */
+
+export async function getDataInconsistencies(projectId?: number): Promise<InconsistencyGroup[]> {
+  const projects = await getProjects(projectId)
+  const result: InconsistencyGroup[] = []
+
+  for (const p of projects) {
+    const groups: Record<string, InconsistencyGroup> = {}
+    const add = (
+      type: InconsistencyType,
+      meta: { formId?: string; field?: string; foundValue?: string; expectedValue?: string },
+      suggestion: string,
+      record: { id: string; name?: string; createdAt?: string },
+    ) => {
+      const id = [
+        type, p.id, meta.formId ?? "", meta.field ?? "",
+        meta.foundValue ?? "", meta.expectedValue ?? "",
+      ].join("|")
+      if (!groups[id]) {
+        groups[id] = {
+          id, type, projectId: p.id, projectName: p.name,
+          ...meta, count: 0, suggestion, records: [],
+        }
+      }
+      groups[id].records.push(record)
+      groups[id].count = groups[id].records.length
+    }
+
+    try {
+      const formIds = await fetchProjectFormIds(p.id)
+      const parte1 = await carregarParte1(p.id)
+      const porSubmissao: Record<string, { formId: string; row: SubmissionRow }> = {}
+
+      for (const { formId, valores } of parte1) {
+        for (const v of valores) {
+          for (const sid of [v.__id, v.meta?.instanceID, v.preliminar?.auto_id]) {
+            const key = idSemPrefixo(sid)
+            if (key) porSubmissao[key] = { formId, row: v }
+          }
+
+          const record = {
+            id: v.meta?.instanceID || v.__id || "",
+            name: v.preliminar?.nome_pessoa_idosa?.trim() || undefined,
+            createdAt: v.__system?.submissionDate?.slice(0, 10),
+          }
+          const brutoNome = v.preliminar?.municipio_nome ?? ""
+          const bruto = brutoNome.trim() ? brutoNome : (v.preliminar?.municipio_outro ?? "")
+          if (!bruto.trim()) {
+            add(
+              "municipio_ausente",
+              { formId, field: "municipio_nome" },
+              "Preencher o município no ODK Central editando a submissão listada (ou reenviar o formulário corrigido pelo agente).",
+              record,
+            )
+            continue
+          }
+          const canonico = normalizarMunicipio(bruto)
+          if (bruto !== canonico) {
+            add(
+              "municipio_fora_padrao",
+              {
+                formId,
+                field: brutoNome.trim() ? "municipio_nome" : "municipio_outro",
+                foundValue: bruto,
+                expectedValue: canonico,
+              },
+              `Padronizar o município para "${canonico}" no ODK Central: editar as submissões listadas (ou reenviar corrigido pelo agente) e, se o valor vier de opção duplicada, ajustar a lista de escolhas na próxima versão do formulário, com backup antes.`,
+              record,
+            )
+          }
+        }
+      }
+
+      const entities = await getEntities(p.id, "pessoas_idosas").catch(() => [])
+      const entidadeComCidade: Record<string, boolean> = {}
+      for (const e of entities) {
+        const lbl = partesDoLabelEntidade(e)
+        const link = lbl.refUuid ? porSubmissao[lbl.refUuid] : undefined
+        if (!link) {
+          add(
+            "entidade_sem_submissao",
+            { field: "label" },
+            "Conferir se a submissão foi excluída ou se a entidade ficou órfã. Após backup e confirmação, desativar/remover a entidade no ODK Central; não alterar o formulário.",
+            { id: e.uuid, name: lbl.nome || undefined },
+          )
+          continue
+        }
+        const cidadeForm = link.row.preliminar?.municipio_nome?.trim()
+          || link.row.preliminar?.municipio_outro?.trim() || ""
+        const ufForm = (link.row.preliminar?.uf ?? "").toUpperCase()
+        if (lbl.cidade !== cidadeForm || lbl.uf !== ufForm) {
+          const esperado = `${normalizarMunicipio(cidadeForm)}/${ufForm.toLowerCase()}`
+          const encontrado = `${lbl.cidade}/${lbl.uf.toLowerCase()}`
+          add(
+            "label_entidade_desatualizado",
+            {
+              formId: link.formId,
+              field: "label",
+              foundValue: encontrado,
+              expectedValue: esperado,
+            },
+            `O formulário já está correto ("${esperado}"). No ODK Central, atualizar o label da entidade em Entidades → pessoas_idosas (ou reenviar a submissão com atualização da entidade); não é necessário alterar o formulário.`,
+            { id: e.uuid, name: lbl.nome || undefined },
+          )
+        }
+        if (cidadeDaSubmissao(link.row)) entidadeComCidade[e.uuid] = true
+      }
+
+      if (formIds.includes("form_parte_2")) {
+        const values = await getAllSubmissions(p.id, "form_parte_2")
+          .catch(() => [] as unknown[]) as SubmissionRow[]
+        for (const v of values) {
+          const pid = v.preliminar?.pessoa_idosa ?? ""
+          if (pid && entidadeComCidade[pid]) continue
+          add(
+            "parte2_sem_vinculo",
+            { formId: "form_parte_2", field: "pessoa_idosa" },
+            "Conferir a pessoa idosa vinculada nesta Parte 2: ela precisa existir em Entidades → pessoas_idosas e ter submissão da Parte 1 com município válido. Corrigir/reenviar a submissão no ODK Central.",
+            {
+              id: v.meta?.instanceID || v.__id || "",
+              name: v.preliminar?.nome_agente?.trim() || undefined,
+              createdAt: v.__system?.submissionDate?.slice(0, 10),
+            },
+          )
+        }
+      }
+
+      result.push(...Object.values(groups))
+    } catch {
+      /* skip */
+    }
+  }
+
+  const ordem: Record<InconsistencyType, number> = {
+    label_entidade_desatualizado: 1,
+    municipio_fora_padrao: 2,
+    municipio_ausente: 3,
+    entidade_sem_submissao: 4,
+    parte2_sem_vinculo: 5,
+  }
+  return result.sort((a, b) => ordem[a.type] - ordem[b.type] || a.projectId - b.projectId)
 }
