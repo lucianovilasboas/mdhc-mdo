@@ -11,7 +11,7 @@ import type {
   RightsIndicator, MultiSelectIndicator, MultiSelectItem,
   CityMultiSelectEntry, CityRightsEntry, MapPoint,
   FuncionamentoItem, FuncionamentoProfile,
-  InconsistencyGroup, InconsistencyType,
+  InconsistencyGroup, InconsistencyType, CorrectionStatus,
 } from "@/types"
 
 /* ------------------------------------------------------------------ */
@@ -97,12 +97,14 @@ interface OdkEntityLabel {
 function partesDoLabelEntidade(e: OdkEntityLabel) {
   const label = e.currentVersion?.label ?? ""
   const [nome = "", afterPipe = ""] = label.split("|")
-  const match = afterPipe.match(/.*-([^/]+)\/([a-z]{2,3})$/i)
+  const slash = afterPipe.match(/\/([a-z]{2,3})$/i)
+  const semUf = slash ? afterPipe.slice(0, slash.index) : afterPipe
+  const dash = semUf.lastIndexOf("-")
   const refUuid = label.match(/uuid:([0-9a-f-]+)\s*$/i)?.[1]
   return {
     nome: nome.trim(),
-    cidade: match?.[1]?.trim() ?? "",
-    uf: (match?.[2] ?? "").toUpperCase(),
+    cidade: dash >= 0 ? semUf.slice(dash + 1).trim() : "",
+    uf: (slash?.[1] ?? "").toUpperCase(),
     refUuid,
   }
 }
@@ -1018,6 +1020,31 @@ export async function getMapPoints(projectId?: number): Promise<MapPoint[]> {
 /* Inconsistências nos dados (auditoria)                               */
 /* ------------------------------------------------------------------ */
 
+function statusFormulario(bruto: string | undefined): CorrectionStatus {
+  if (!bruto || !bruto.trim()) return "ausente"
+  return bruto === normalizarMunicipio(bruto) ? "corrigido" : "pendente"
+}
+
+function statusLabel(lbl: { cidade: string; uf: string }, cidadeEsperada: string, ufEsperada: string): CorrectionStatus {
+  if (!lbl.cidade || !lbl.uf) return "ausente"
+  if (lbl.cidade === cidadeEsperada && lbl.uf === ufEsperada) return "corrigido"
+  return "pendente"
+}
+
+function piorStatus(statuses: (CorrectionStatus | undefined)[]): CorrectionStatus {
+  const validos = statuses.filter((s): s is CorrectionStatus => Boolean(s))
+  if (validos.length === 0) return "nao_aplicavel"
+  if (validos.includes("ausente")) return "ausente"
+  if (validos.includes("pendente")) return "pendente"
+  if (validos.includes("corrigido")) return "corrigido"
+  return "nao_aplicavel"
+}
+
+function valorUnico(valores: (string | undefined)[]): string | undefined {
+  const set = new Set(valores.filter((v): v is string => Boolean(v)))
+  return set.size === 1 ? [...set][0] : undefined
+}
+
 export async function getDataInconsistencies(projectId?: number): Promise<InconsistencyGroup[]> {
   const projects = await getProjects(projectId)
   const result: InconsistencyGroup[] = []
@@ -1028,7 +1055,19 @@ export async function getDataInconsistencies(projectId?: number): Promise<Incons
       type: InconsistencyType,
       meta: { formId?: string; field?: string; foundValue?: string; expectedValue?: string },
       suggestion: string,
-      record: { id: string; name?: string; createdAt?: string },
+      record: {
+        id: string
+        name?: string
+        createdAt?: string
+        entityId?: string
+        entityLabel?: string
+        formValue?: string
+        formPath?: string
+        entityPath?: string
+        formStatus?: CorrectionStatus
+        entityStatus?: CorrectionStatus
+        detail?: string
+      },
     ) => {
       const id = [
         type, p.id, meta.formId ?? "", meta.field ?? "",
@@ -1047,7 +1086,15 @@ export async function getDataInconsistencies(projectId?: number): Promise<Incons
     try {
       const formIds = await fetchProjectFormIds(p.id)
       const parte1 = await carregarParte1(p.id)
+      const entities: OdkEntityLabel[] = await getEntities(p.id, "pessoas_idosas").catch(() => [])
       const porSubmissao: Record<string, { formId: string; row: SubmissionRow }> = {}
+      const entidadePorRef: Record<string, OdkEntityLabel> = {}
+      const entidadePorUuid: Record<string, OdkEntityLabel> = {}
+      for (const e of entities) {
+        const lbl = partesDoLabelEntidade(e)
+        entidadePorUuid[e.uuid] = e
+        if (lbl.refUuid) entidadePorRef[lbl.refUuid] = e
+      }
 
       for (const { formId, valores } of parte1) {
         for (const v of valores) {
@@ -1056,40 +1103,66 @@ export async function getDataInconsistencies(projectId?: number): Promise<Incons
             if (key) porSubmissao[key] = { formId, row: v }
           }
 
-          const record = {
+          const ent = entidadePorRef[idSemPrefixo(v.__id)]
+          const lblEnt = ent ? partesDoLabelEntidade(ent) : null
+          const brutoNome = v.preliminar?.municipio_nome ?? ""
+          const bruto = brutoNome.trim() ? brutoNome : (v.preliminar?.municipio_outro ?? "")
+          const campo = brutoNome.trim() ? "municipio_nome" : "municipio_outro"
+          const formPath = `${formId} › preliminar.${campo}`
+          const ufForm = (v.preliminar?.uf ?? "").toUpperCase()
+          const recordBase = {
             id: v.meta?.instanceID || v.__id || "",
             name: v.preliminar?.nome_pessoa_idosa?.trim() || undefined,
             createdAt: v.__system?.submissionDate?.slice(0, 10),
+            entityId: ent?.uuid,
+            entityLabel: ent?.currentVersion?.label ?? undefined,
+            entityPath: ent ? "pessoas_idosas › currentVersion.label" : undefined,
           }
-          const brutoNome = v.preliminar?.municipio_nome ?? ""
-          const bruto = brutoNome.trim() ? brutoNome : (v.preliminar?.municipio_outro ?? "")
+
           if (!bruto.trim()) {
+            const entStatus: CorrectionStatus = !ent
+              ? "nao_aplicavel"
+              : (lblEnt && (!lblEnt.cidade || !lblEnt.uf) ? "ausente" : "pendente")
             add(
               "municipio_ausente",
               { formId, field: "municipio_nome" },
-              "Preencher o município no ODK Central editando a submissão listada (ou reenviar o formulário corrigido pelo agente).",
-              record,
+              "Aguardando definição da correção.",
+              {
+                ...recordBase,
+                formValue: "(vazio)",
+                formPath: `${formId} › preliminar.municipio_nome`,
+                formStatus: "ausente",
+                entityStatus: entStatus,
+                detail: !ent
+                  ? "Entidade não vinculada a esta submissão"
+                  : (lblEnt && !lblEnt.cidade ? "Label da entidade também sem cidade" : undefined),
+              },
             )
             continue
           }
+
           const canonico = normalizarMunicipio(bruto)
           if (bruto !== canonico) {
+            const entStatus: CorrectionStatus = ent && lblEnt
+              ? statusLabel(lblEnt, canonico, ufForm)
+              : "nao_aplicavel"
             add(
               "municipio_fora_padrao",
+              { formId, field: campo, foundValue: bruto, expectedValue: canonico },
+              "Aguardando definição da correção.",
               {
-                formId,
-                field: brutoNome.trim() ? "municipio_nome" : "municipio_outro",
-                foundValue: bruto,
-                expectedValue: canonico,
+                ...recordBase,
+                formValue: bruto,
+                formPath,
+                formStatus: "pendente",
+                entityStatus: entStatus,
+                detail: !ent ? "Entidade não vinculada a esta submissão" : undefined,
               },
-              `Padronizar o município para "${canonico}" no ODK Central: editar as submissões listadas (ou reenviar corrigido pelo agente) e, se o valor vier de opção duplicada, ajustar a lista de escolhas na próxima versão do formulário, com backup antes.`,
-              record,
             )
           }
         }
       }
 
-      const entities = await getEntities(p.id, "pessoas_idosas").catch(() => [])
       const entidadeComCidade: Record<string, boolean> = {}
       for (const e of entities) {
         const lbl = partesDoLabelEntidade(e)
@@ -1098,27 +1171,46 @@ export async function getDataInconsistencies(projectId?: number): Promise<Incons
           add(
             "entidade_sem_submissao",
             { field: "label" },
-            "Conferir se a submissão foi excluída ou se a entidade ficou órfã. Após backup e confirmação, desativar/remover a entidade no ODK Central; não alterar o formulário.",
-            { id: e.uuid, name: lbl.nome || undefined },
+            "Aguardando definição da correção.",
+            {
+              id: e.uuid,
+              name: lbl.nome || undefined,
+              entityId: e.uuid,
+              entityLabel: e.currentVersion?.label ?? undefined,
+              entityPath: "pessoas_idosas › currentVersion.label",
+              entityStatus: "ausente",
+              formStatus: "nao_aplicavel",
+              detail: "Entidade não vinculada a nenhuma submissão",
+            },
           )
           continue
         }
-        const cidadeForm = link.row.preliminar?.municipio_nome?.trim()
-          || link.row.preliminar?.municipio_outro?.trim() || ""
+
+        const formCityRaw = link.row.preliminar?.municipio_nome ?? ""
+        const formCity = formCityRaw.trim() || link.row.preliminar?.municipio_outro?.trim() || ""
         const ufForm = (link.row.preliminar?.uf ?? "").toUpperCase()
-        if (lbl.cidade !== cidadeForm || lbl.uf !== ufForm) {
-          const esperado = `${normalizarMunicipio(cidadeForm)}/${ufForm.toLowerCase()}`
-          const encontrado = `${lbl.cidade}/${lbl.uf.toLowerCase()}`
+        if (lbl.cidade !== formCity || lbl.uf !== ufForm) {
+          const canonico = normalizarMunicipio(formCity)
+          const encontrado = `${lbl.cidade || "(sem cidade)"}/${lbl.uf.toLowerCase() || "(sem UF)"}`
+          const esperado = `${canonico || "(sem cidade)"}/${ufForm.toLowerCase() || "(sem UF)"}`
+          const formStatus = statusFormulario(formCityRaw.trim() ? formCityRaw : formCity)
+          const entityStatus: CorrectionStatus = (!lbl.cidade || !lbl.uf) ? "ausente" : "pendente"
           add(
             "label_entidade_desatualizado",
+            { formId: link.formId, field: "label", foundValue: encontrado, expectedValue: esperado },
+            "Aguardando definição da correção.",
             {
-              formId: link.formId,
-              field: "label",
-              foundValue: encontrado,
-              expectedValue: esperado,
+              id: e.uuid,
+              name: lbl.nome || undefined,
+              entityId: e.uuid,
+              entityLabel: e.currentVersion?.label ?? undefined,
+              entityPath: "pessoas_idosas › currentVersion.label",
+              entityStatus,
+              formValue: `${formCity || "(vazio)"}/${ufForm.toLowerCase() || "(sem UF)"}`,
+              formPath: `${link.formId} › preliminar.municipio_nome`,
+              formStatus,
+              detail: `Submissão vinculada: ${link.row.meta?.instanceID || link.row.__id || ""}`,
             },
-            `O formulário já está correto ("${esperado}"). No ODK Central, atualizar o label da entidade em Entidades → pessoas_idosas (ou reenviar a submissão com atualização da entidade); não é necessário alterar o formulário.`,
-            { id: e.uuid, name: lbl.nome || undefined },
           )
         }
         if (cidadeDaSubmissao(link.row)) entidadeComCidade[e.uuid] = true
@@ -1130,17 +1222,49 @@ export async function getDataInconsistencies(projectId?: number): Promise<Incons
         for (const v of values) {
           const pid = v.preliminar?.pessoa_idosa ?? ""
           if (pid && entidadeComCidade[pid]) continue
+          const ent = pid ? entidadePorUuid[pid] : undefined
+          const lbl = ent ? partesDoLabelEntidade(ent) : null
+          const link = lbl?.refUuid ? porSubmissao[lbl.refUuid] : undefined
+          const formStatus: CorrectionStatus = pid ? "pendente" : "ausente"
+          let entityStatus: CorrectionStatus = "ausente"
+          let detail = "Entidade não vinculada a nenhuma submissão"
+          if (!pid) {
+            detail = "Campo pessoa_idosa vazio"
+          } else if (!ent) {
+            detail = "Entidade referenciada não existe em pessoas_idosas"
+          } else if (!link) {
+            detail = "Entidade não vinculada a nenhuma submissão"
+          } else if (!cidadeDaSubmissao(link.row)) {
+            entityStatus = "ausente"
+            detail = "Parte 1 vinculada sem município"
+          }
           add(
             "parte2_sem_vinculo",
             { formId: "form_parte_2", field: "pessoa_idosa" },
-            "Conferir a pessoa idosa vinculada nesta Parte 2: ela precisa existir em Entidades → pessoas_idosas e ter submissão da Parte 1 com município válido. Corrigir/reenviar a submissão no ODK Central.",
+            "Aguardando definição da correção.",
             {
               id: v.meta?.instanceID || v.__id || "",
               name: v.preliminar?.nome_agente?.trim() || undefined,
               createdAt: v.__system?.submissionDate?.slice(0, 10),
+              entityId: pid || undefined,
+              entityLabel: ent?.currentVersion?.label ?? undefined,
+              entityPath: ent ? "pessoas_idosas › currentVersion.label" : undefined,
+              entityStatus,
+              formValue: pid || "(vazio)",
+              formPath: "form_parte_2 › preliminar.pessoa_idosa",
+              formStatus,
+              detail,
             },
           )
         }
+      }
+
+      for (const g of Object.values(groups)) {
+        g.formStatus = piorStatus(g.records.map((r) => r.formStatus))
+        g.entityStatus = piorStatus(g.records.map((r) => r.entityStatus))
+        g.formPath = valorUnico(g.records.map((r) => r.formPath))
+        g.entityPath = valorUnico(g.records.map((r) => r.entityPath))
+        g.formValue = valorUnico(g.records.map((r) => r.formValue))
       }
 
       result.push(...Object.values(groups))

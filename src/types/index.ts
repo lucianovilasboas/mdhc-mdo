@@ -226,10 +226,20 @@ export type InconsistencyType =
   | "entidade_sem_submissao"
   | "parte2_sem_vinculo"
 
+export type CorrectionStatus = "corrigido" | "pendente" | "ausente" | "nao_aplicavel"
+
 export interface InconsistencyRecord {
   id: string
   name?: string
   createdAt?: string
+  entityId?: string
+  entityLabel?: string
+  formValue?: string
+  formPath?: string
+  entityPath?: string
+  formStatus?: CorrectionStatus
+  entityStatus?: CorrectionStatus
+  detail?: string
 }
 
 export interface InconsistencyGroup {
@@ -243,6 +253,12 @@ export interface InconsistencyGroup {
   expectedValue?: string
   count: number
   suggestion: string
+  formPath?: string
+  entityPath?: string
+  formValue?: string
+  entityValue?: string
+  formStatus?: CorrectionStatus
+  entityStatus?: CorrectionStatus
   records: InconsistencyRecord[]
 }
 
